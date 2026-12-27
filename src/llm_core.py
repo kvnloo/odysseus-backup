@@ -5488,12 +5488,14 @@ async def _stream_candidate_with_context_recovery(
     capability_recovery_factory=None,
     retry_degenerate_stream_once: bool = False,
     retry_transient_precontent: bool = False,
+    strict_settlement: bool = False,
 ):
     """Retry recoverable pre-content request-shape rejections once per kind."""
 
     from src.generation_budget import (
         context_safety_margin,
         estimate_multimodal_image_tokens,
+        estimate_request_tokens,
         estimate_tool_schema_tokens,
         plan_context_recovery,
     )
@@ -5505,12 +5507,17 @@ async def _stream_candidate_with_context_recovery(
     capability_recovery_attempted = False
     degenerate_recovery_attempted = False
     availability_recovery_attempted = False
+    allow_context_recovery = candidate_kwargs.get("_d13_submission") is None
 
     while True:
         emitted = False
         pending = []
         retry = False
-        hold_attempt = retry_degenerate_stream_once and not degenerate_recovery_attempted
+        hold_attempt = (
+            not strict_settlement
+            and retry_degenerate_stream_once
+            and not degenerate_recovery_attempted
+        )
         held_output = []
         candidate_stream = stream_llm(
             url,
@@ -5553,16 +5560,35 @@ async def _stream_candidate_with_context_recovery(
                         event_data = json.loads(chunk[6:])
                     except (TypeError, ValueError, json.JSONDecodeError):
                         pass
+                malformed = not isinstance(event_data, dict)
+                if malformed:
+                    event_data = {}
+                event_type = event_data.get("type")
                 substantive = (
                     isinstance(event_data.get("delta"), str)
                     and bool(event_data["delta"].strip())
                 ) or (
-                    event_data.get("type") == "tool_calls"
+                    event_type == "tool_calls"
                     and bool(event_data.get("calls"))
                 )
+                if strict_settlement and not chunk.startswith("event: error"):
+                    if event_type == "usage":
+                        # Preserve billable usage reported before a pre-content
+                        # failure without marking semantic output as committed.
+                        yield chunk
+                        continue
+                    if (
+                        is_done
+                        or malformed
+                        or not chunk.startswith("data: ")
+                        or event_type not in ("model_actual", "model_response_ref")
+                    ):
+                        substantive = True
 
                 if (
-                    chunk.startswith("event: error")
+                    not strict_settlement
+                    and allow_context_recovery
+                    and chunk.startswith("event: error")
                     and not emitted
                     and recovery_context_limit is not None
                     and context_recovery_attempts < 2
@@ -5611,7 +5637,8 @@ async def _stream_candidate_with_context_recovery(
                     break
 
                 if (
-                    chunk.startswith("event: error")
+                    not strict_settlement
+                    and chunk.startswith("event: error")
                     and not emitted
                     and retry_transient_precontent
                     and not availability_recovery_attempted
@@ -5629,7 +5656,8 @@ async def _stream_candidate_with_context_recovery(
                     break
 
                 if (
-                    chunk.startswith("event: error")
+                    allow_context_recovery
+                    and chunk.startswith("event: error")
                     and not emitted
                     and context_recovery_attempts < 2
                 ):
@@ -5644,6 +5672,8 @@ async def _stream_candidate_with_context_recovery(
                         context_recovery_attempts += 1
                         recovery_context_limit = plan.context_limit
                         candidate_kwargs["max_tokens"] = plan.max_tokens
+                        if candidate_kwargs.get("_strict_retry") is not None:
+                            candidate_kwargs["_strict_retry"] = StrictProviderRetry()
                         if plan.context_limit:
                             from src.context_compactor import (
                                 prune_multimodal_images,
@@ -5672,6 +5702,28 @@ async def _stream_candidate_with_context_recovery(
                                 - tool_tokens
                                 - estimate_multimodal_image_tokens(candidate_messages),
                             )
+                            # When the provider reports an input-only overflow
+                            # whose token count exceeds our local estimate,
+                            # scale the text budget by the observed ratio so the
+                            # retry trims enough history to fit under the
+                            # provider's actual tokenizer.
+                            if (
+                                plan.observed_input_tokens
+                                and plan.observed_input_tokens >= plan.context_limit
+                            ):
+                                estimated_total = estimate_request_tokens(
+                                    candidate_messages,
+                                    candidate_kwargs.get("tools"),
+                                )
+                                if 0 < estimated_total < plan.observed_input_tokens:
+                                    message_context = max(
+                                        1,
+                                        int(
+                                            message_context
+                                            * estimated_total
+                                            / plan.observed_input_tokens
+                                        ),
+                                    )
                             if context_recovery_attempts > 1:
                                 message_context = max(1, int(message_context * 0.7))
                             candidate_messages = trim_for_context(
@@ -5743,6 +5795,8 @@ async def _stream_candidate_with_context_recovery(
                 try:
                     await close_candidate()
                 except Exception as close_error:
+                    if strict_settlement:
+                        raise
                     logger.warning(
                         "[context-recovery] failed to close model=%s stream: %s",
                         model,
@@ -5970,9 +6024,10 @@ async def stream_llm_with_fallback(candidates, messages, **kwargs):
                     "max_tokens": bounded_max_tokens,
                 }
 
+        sealed_submission = candidate_kwargs.get("_d13_submission") is not None
         candidate_stream = stream_llm(
             url, model, candidate_messages, headers=headers, **candidate_kwargs,
-        ) if strict_settlement else _stream_candidate_with_context_recovery(
+        ) if sealed_submission else _stream_candidate_with_context_recovery(
             url,
             model,
             candidate_messages,
@@ -5992,8 +6047,11 @@ async def stream_llm_with_fallback(candidates, messages, **kwargs):
                 if candidate_capability_recovery_factory is not None
                 else None
             ),
-            retry_degenerate_stream_once=retry_degenerate_stream_once,
-            retry_transient_precontent=len(cands) == 1,
+            retry_degenerate_stream_once=(
+                False if strict_settlement else retry_degenerate_stream_once
+            ),
+            retry_transient_precontent=(False if strict_settlement else len(cands) == 1),
+            strict_settlement=strict_settlement,
         )
         try:
             async for chunk in candidate_stream:
